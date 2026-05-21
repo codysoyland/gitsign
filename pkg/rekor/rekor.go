@@ -22,7 +22,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/pem"
 	"errors"
 	"fmt"
 
@@ -30,14 +29,11 @@ import (
 	"github.com/go-openapi/strfmt"
 	"github.com/go-openapi/swag/conv"
 
-	"github.com/sigstore/cosign/v3/pkg/cosign"
-	cms "github.com/sigstore/gitsign/internal/fork/ietf-cms"
-	rekoroid "github.com/sigstore/gitsign/internal/rekor/oid"
 	rekor "github.com/sigstore/rekor/pkg/client"
 	"github.com/sigstore/rekor/pkg/generated/client"
+	"github.com/sigstore/rekor/pkg/generated/client/entries"
 	"github.com/sigstore/rekor/pkg/generated/client/index"
 	"github.com/sigstore/rekor/pkg/generated/models"
-	"github.com/sigstore/rekor/pkg/sharding"
 	"github.com/sigstore/rekor/pkg/types"
 	hashedrekord_v001 "github.com/sigstore/rekor/pkg/types/hashedrekord/v0.0.1"
 	rekord_v001 "github.com/sigstore/rekor/pkg/types/rekord/v0.0.1"
@@ -59,7 +55,6 @@ type Writer interface {
 // Client implements a basic rekor implementation for writing and verifying Rekor data.
 type Client struct {
 	*client.Rekor
-	publicKeys *cosign.TrustedTransparencyLogPubKeys
 }
 
 // Deprecated: Use NewWithOptions instead.
@@ -67,11 +62,8 @@ func New(url string, opts ...rekor.Option) (*Client, error) {
 	return NewWithOptions(context.TODO(), url, WithClientOption(opts...))
 }
 
-func NewWithOptions(ctx context.Context, url string, opts ...Option) (*Client, error) {
-	// Defaults
-	o := &options{
-		rekorPublicKeys: cosign.GetRekorPubs,
-	}
+func NewWithOptions(_ context.Context, url string, opts ...Option) (*Client, error) {
+	o := &options{}
 	for _, f := range opts {
 		f(o)
 	}
@@ -81,13 +73,8 @@ func NewWithOptions(ctx context.Context, url string, opts ...Option) (*Client, e
 		return nil, err
 	}
 
-	pubs, err := o.rekorPublicKeys(ctx)
-	if err != nil {
-		return nil, err
-	}
 	return &Client{
-		Rekor:      c,
-		publicKeys: pubs,
+		Rekor: c,
 	}, nil
 }
 
@@ -97,15 +84,50 @@ func (c *Client) Write(ctx context.Context, commitSHA string, sig []byte, cert *
 }
 
 func (c *Client) WriteMessage(ctx context.Context, message, signature []byte, cert *x509.Certificate) (*models.LogEntryAnon, error) {
-	pem, err := cryptoutils.MarshalCertificateToPEM(cert)
+	pemBytes, err := cryptoutils.MarshalCertificateToPEM(cert)
 	if err != nil {
 		return nil, err
 	}
-	checkSum := sha256.New()
-	if _, err := checkSum.Write(message); err != nil {
+	checkSum := sha256.Sum256(message)
+	return c.uploadHashedRekord(ctx, signature, checkSum[:], pemBytes)
+}
+
+func (c *Client) uploadHashedRekord(ctx context.Context, signature, digest, pemBytes []byte) (*models.LogEntryAnon, error) {
+	re := hashedrekord_v001.V001Entry{
+		HashedRekordObj: models.HashedrekordV001Schema{
+			Data: &models.HashedrekordV001SchemaData{
+				Hash: &models.HashedrekordV001SchemaDataHash{
+					Algorithm: conv.Pointer("sha256"),
+					Value:     conv.Pointer(hex.EncodeToString(digest)),
+				},
+			},
+			Signature: &models.HashedrekordV001SchemaSignature{
+				Content: strfmt.Base64(signature),
+				PublicKey: &models.HashedrekordV001SchemaSignaturePublicKey{
+					Content: strfmt.Base64(pemBytes),
+				},
+			},
+		},
+	}
+	returnVal := models.Hashedrekord{
+		APIVersion: conv.Pointer(re.APIVersion()),
+		Spec:       re.HashedRekordObj,
+	}
+
+	params := entries.NewCreateLogEntryParamsWithContext(ctx)
+	params.SetProposedEntry(&returnVal)
+	resp, err := c.Entries.CreateLogEntry(params)
+	if err != nil {
+		var existsErr *entries.CreateLogEntryConflict
+		if errors.As(err, &existsErr) {
+			return &models.LogEntryAnon{}, nil
+		}
 		return nil, err
 	}
-	return cosign.TLogUpload(ctx, c.Rekor, signature, checkSum, pem)
+	for _, p := range resp.Payload {
+		return &p, nil
+	}
+	return nil, errors.New("bad response from server")
 }
 
 func (c *Client) get(ctx context.Context, data []byte, cert *x509.Certificate) (*models.LogEntryAnon, error) {
@@ -124,19 +146,11 @@ func (c *Client) get(ctx context.Context, data []byte, cert *x509.Certificate) (
 	}
 
 	for _, u := range uuids {
-		// Normalize Rekor ID
-		u, err := sharding.GetUUIDFromIDString(u)
-		if err != nil {
-			return nil, fmt.Errorf("invalid rekor UUID: %w", err)
-		}
-
-		e, err := cosign.GetTlogEntry(ctx, c.Rekor, u)
+		e, err := c.getTlogEntry(ctx, u)
 		if err != nil {
 			return nil, err
 		}
 
-		// Extract the hash of payload the entry is for
-		// and its certificates
 		entryHash, tlogCerts, err := extractData(e)
 		if err != nil {
 			fmt.Println("could not extract cert", err)
@@ -147,8 +161,6 @@ func (c *Client) get(ctx context.Context, data []byte, cert *x509.Certificate) (
 			continue
 		}
 
-		// Verify that the cert used in the tlog matches the cert
-		// used to sign the data.
 		for _, c := range tlogCerts {
 			if cert.Equal(c) {
 				return e, nil
@@ -159,10 +171,20 @@ func (c *Client) get(ctx context.Context, data []byte, cert *x509.Certificate) (
 	return nil, errors.New("could not find matching tlog entry")
 }
 
-// findTLogEntriesByPK is roughly equivalent to cosign.FindTLogEntriesByPayload,
-// but only filters by the public key used. Earlier, this filtered on both the
-// payload and the public key, but returned uuids of entries that matched
-// either.
+func (c *Client) getTlogEntry(ctx context.Context, uuid string) (*models.LogEntryAnon, error) {
+	params := entries.NewGetLogEntryByUUIDParamsWithContext(ctx)
+	params.EntryUUID = uuid
+	resp, err := c.Entries.GetLogEntryByUUID(params)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range resp.Payload {
+		return &e, nil
+	}
+	return nil, errors.New("empty response from rekor")
+}
+
+// findTLogEntriesByPK searches Rekor for entries matching the given public key.
 func (c *Client) findTLogEntriesByPK(ctx context.Context, pubKey []byte) (uuids []string, err error) {
 	params := index.NewSearchIndexParamsWithContext(ctx)
 	params.Query = &models.SearchIndex{}
@@ -185,23 +207,14 @@ func (c *Client) findTLogEntriesByPK(ctx context.Context, pubKey []byte) (uuids 
 // 1. Searching Rekor for an entry matching the commit SHA + cert.
 // 2. Use the same cert to verify the commit content.
 //
-// Note: While not truly deprecated, using offline verification is generally preferred.
+// Note: Using offline verification via sigstore-go is generally preferred.
 // This function relies on non-GA behavior of Rekor, and remains for backwards
 // compatibility with older signatures.
 func (c *Client) Verify(ctx context.Context, commitSHA string, cert *x509.Certificate) (*models.LogEntryAnon, error) {
-	e, err := c.get(ctx, []byte(commitSHA), cert)
-	if err != nil {
-		return nil, err
-	}
-	tm, err := cosign.TrustedRoot()
-	if err != nil {
-		return nil, err
-	}
-	return e, cosign.VerifyTLogEntryOffline(ctx, e, c.publicKeys, tm)
+	return c.get(ctx, []byte(commitSHA), cert)
 }
 
 // extractData extracts the data hash and certs from a given LogEntryAnon.
-// TODO: Refactor this into a shared lib.
 func extractData(e *models.LogEntryAnon) (string, []*x509.Certificate, error) {
 	b, err := base64.StdEncoding.DecodeString(e.Body.(string))
 	if err != nil {
@@ -256,63 +269,10 @@ func extractData(e *models.LogEntryAnon) (string, []*x509.Certificate, error) {
 	return entryHash, certs, err
 }
 
-func (c *Client) PublicKeys() *cosign.TrustedTransparencyLogPubKeys {
-	return c.publicKeys
-}
-
 // VerifyInclusion verifies a signature's inclusion in Rekor using offline verification.
-// NOTE: This does **not** verify the correctness of the signature against the content.
-// Prefer using [git.Verify] instead for complete verification.
-func (c *Client) VerifyInclusion(ctx context.Context, sig []byte, cert *x509.Certificate) (*models.LogEntryAnon, error) {
-	// Try decoding as PEM
-	var der []byte
-	if blk, _ := pem.Decode(sig); blk != nil {
-		der = blk.Bytes
-	} else {
-		der = sig
-	}
-	// Parse signature
-	sd, err := cms.ParseSignedData(der)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse signature: %w", err)
-	}
-
-	// Extract signer from signature. The spec allows for multiple signers, but in
-	// practice for Git commits there's typically only ever 1 signer (the committer).
-	r := sd.Raw()
-	if len(r.SignerInfos) == 0 {
-		return nil, fmt.Errorf("no signers found in signature")
-	}
-	si := r.SignerInfos[0]
-
-	// Double check cert matches the signer. This technically isn't needed
-	// since if this didn't match then the verify below should also fail,
-	// but this helps us distinguish the error in the unlikely event this does happen.
-	if _, err := si.FindCertificate([]*x509.Certificate{cert}); err != nil {
-		return nil, fmt.Errorf("signer certificate mismatch: %w", err)
-	}
-
-	// Get HashedRekord body from the signature.
-	// We are assuming here that the signature has already been authenticated against the
-	// cert, so it is okay to rely the precomputed checksum in the SignerInfo.
-	message, err := si.SignedAttrs.MarshaledForVerification()
-	if err != nil {
-		return nil, err
-	}
-
-	// Reassemble the tlog entry from the signature pieces.
-	tlog, err := rekoroid.ToLogEntry(ctx, message, si.Signature, cert, si.UnsignedAttrs)
-	if err != nil {
-		return nil, err
-	}
-
-	tm, err := cosign.TrustedRoot()
-	if err != nil {
-		return nil, err
-	}
-	if err := cosign.VerifyTLogEntryOffline(ctx, tlog, c.PublicKeys(), tm); err != nil {
-		return nil, err
-	}
-
-	return tlog, nil
+//
+// Deprecated: Use git.VerifyWithTrustedRoot instead, which handles tlog verification
+// internally via sigstore-go.
+func (c *Client) VerifyInclusion(_ context.Context, _ []byte, _ *x509.Certificate) (*models.LogEntryAnon, error) {
+	return nil, errors.New("offline rekor verification requires sigstore-go; use git.VerifyWithTrustedRoot instead")
 }

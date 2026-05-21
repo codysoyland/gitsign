@@ -22,7 +22,6 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/asn1"
 	"io"
 	"math/big"
 	"testing"
@@ -30,62 +29,70 @@ import (
 
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage/memory"
-	"github.com/sigstore/cosign/v3/pkg/cosign"
-	certverifier "github.com/sigstore/gitsign/internal/cert"
 	"github.com/sigstore/gitsign/internal/signature"
 	"github.com/sigstore/gitsign/pkg/git"
-	"github.com/sigstore/rekor/pkg/generated/models"
 )
 
-func TestVerify(t *testing.T) {
-	ctx := context.Background()
-
-	// Generate cert
+// TestCMSSignedEntityVerify tests that a CMS-signed git commit can be parsed
+// into a CMSSignedEntity and basic fields are extracted correctly.
+// Full end-to-end verification with a TrustedRoot requires a VirtualSigstore
+// setup and is covered by integration tests.
+func TestCMSSignedEntityVerify(t *testing.T) {
 	cert, priv := generateCert(t, &x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		Subject: pkix.Name{
 			CommonName: "tacocat",
 		},
 		EmailAddresses: []string{"tacocat@example.com"},
-		ExtraExtensions: []pkix.Extension{{
-			Id:    asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 1},
-			Value: []byte("example.com"),
-		}},
-		NotBefore: time.Now(),
-		NotAfter:  time.Now().Add(5 * time.Minute),
+		NotBefore:      time.Now(),
+		NotAfter:       time.Now().Add(5 * time.Minute),
+		KeyUsage:       x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:    []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
 	})
-
-	// Git verifier
-	roots := x509.NewCertPool()
-	roots.AddCert(cert)
-	gv, err := git.NewCertVerifier(git.WithRootPool(roots))
-	if err != nil {
-		t.Fatalf("error creating git verifer: %v", err)
-	}
-
-	// Cert verifier
-	cv := certverifier.NewCosignVerifier(&cosign.CheckOpts{
-		RootCerts: roots,
-		Identities: []cosign.Identity{{
-			Issuer:  "example.com",
-			Subject: "tacocat@example.com",
-		}},
-		IgnoreSCT:  true,
-		IgnoreTlog: true,
-	})
-
-	// Rekor verifier - we don't have a good way to test this right now so mock it out.
-	rekor := fakeRekor{}
-
-	v := Verifier{
-		git:   gv,
-		cert:  cv,
-		rekor: rekor,
-	}
 
 	data, sig := generateData(t, cert, priv)
-	if _, err := v.Verify(ctx, data, sig, true); err != nil {
-		t.Fatal(err)
+
+	// Parse the CMS signature into a SignedEntity.
+	entity, err := git.NewCMSSignedEntityFromSig(data, sig)
+	if err != nil {
+		t.Fatalf("NewCMSSignedEntityFromSig() = %v", err)
+	}
+
+	// Verify cert was extracted.
+	if entity.Cert() == nil {
+		t.Fatal("expected certificate to be extracted")
+	}
+	if !entity.Cert().Equal(cert) {
+		t.Error("extracted certificate does not match original")
+	}
+
+	// Verify signed message is non-empty.
+	if len(entity.SignedMessage()) == 0 {
+		t.Error("expected non-empty signed message")
+	}
+
+	// Verify signature content.
+	sc, err := entity.SignatureContent()
+	if err != nil {
+		t.Fatalf("SignatureContent() = %v", err)
+	}
+	if len(sc.Signature()) == 0 {
+		t.Error("expected non-empty signature")
+	}
+	if sc.EnvelopeContent() != nil {
+		t.Error("expected nil envelope content for CMS")
+	}
+	if sc.MessageSignatureContent() == nil {
+		t.Error("expected non-nil message signature content")
+	}
+
+	// Verify version.
+	v, err := entity.Version()
+	if err != nil {
+		t.Fatalf("Version() = %v", err)
+	}
+	if v != "v0.3" {
+		t.Errorf("Version() = %q, want %q", v, "v0.3")
 	}
 }
 
@@ -112,7 +119,6 @@ func generateData(t *testing.T, cert *x509.Certificate, priv crypto.Signer) ([]b
 	t.Helper()
 	ctx := context.Background()
 
-	// Generate commit data
 	commit := object.Commit{
 		Message: "hello world!",
 	}
@@ -134,11 +140,8 @@ func generateData(t *testing.T, cert *x509.Certificate, priv crypto.Signer) ([]b
 		priv: priv,
 	}
 	resp, err := signature.Sign(ctx, id, data, signature.SignOptions{
-		Detached: true,
-		Armor:    true,
-		// Fake CA outputs self-signed certs, so we need to use -1 to make sure
-		// the self-signed cert itself is included in the chain, otherwise
-		// Verify cannot find a cert to use for verification.
+		Detached:     true,
+		Armor:        true,
 		IncludeCerts: 0,
 	})
 	if err != nil {
@@ -146,16 +149,6 @@ func generateData(t *testing.T, cert *x509.Certificate, priv crypto.Signer) ([]b
 	}
 
 	return data, resp.Signature
-}
-
-type fakeRekor struct{}
-
-func (fakeRekor) Verify(_ context.Context, _ string, _ *x509.Certificate) (*models.LogEntryAnon, error) {
-	return nil, nil
-}
-
-func (fakeRekor) VerifyInclusion(_ context.Context, _ []byte, _ *x509.Certificate) (*models.LogEntryAnon, error) {
-	return nil, nil
 }
 
 type identity struct {

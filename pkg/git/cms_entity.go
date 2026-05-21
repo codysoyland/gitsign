@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/asn1"
+	"encoding/pem"
 	"fmt"
 
 	"github.com/github/smimesign/ietf-cms/oid"
@@ -45,6 +46,22 @@ type CMSSignedEntity struct {
 	timestamps    [][]byte
 	hasPromise    bool
 	hasProof      bool
+}
+
+// NewCMSSignedEntityFromSig is a convenience wrapper that PEM-decodes and parses
+// a CMS/PKCS7 signature before building a CMSSignedEntity.
+func NewCMSSignedEntityFromSig(data, sig []byte) (*CMSSignedEntity, error) {
+	var der []byte
+	if blk, _ := pem.Decode(sig); blk != nil {
+		der = blk.Bytes
+	} else {
+		der = sig
+	}
+	sd, err := cms.ParseSignedData(der)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse signature: %w", err)
+	}
+	return NewCMSSignedEntity(sd, data)
 }
 
 // NewCMSSignedEntity parses a CMS/PKCS7 signature and the original signed data

@@ -16,25 +16,9 @@ package cert
 
 import (
 	"crypto/x509"
-
-	"github.com/sigstore/cosign/v3/pkg/cosign"
 )
 
 // Verifier verifies a given cert for a set of claims.
 type Verifier interface {
 	Verify(cert *x509.Certificate) error
-}
-
-// CosignVerifier borrows its certificate verification logic from cosign.
-type CosignVerifier struct {
-	opts *cosign.CheckOpts
-}
-
-func NewCosignVerifier(opts *cosign.CheckOpts) *CosignVerifier {
-	return &CosignVerifier{opts: opts}
-}
-
-func (v *CosignVerifier) Verify(cert *x509.Certificate) error {
-	_, err := cosign.ValidateAndUnpackCert(cert, v.opts)
-	return err
 }

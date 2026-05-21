@@ -19,12 +19,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 
 	"github.com/go-git/go-git/v5/plumbing"
-	cms "github.com/sigstore/gitsign/internal/fork/ietf-cms"
 	"github.com/sigstore/gitsign/pkg/rekor"
 	"github.com/sigstore/rekor/pkg/generated/models"
 	"github.com/sigstore/sigstore-go/pkg/root"
@@ -127,20 +125,8 @@ func Verify(ctx context.Context, git Verifier, rekor rekor.Verifier, data, sig [
 // certificate chain, transparency log inclusion, timestamps, and optionally
 // certificate identity — all in a single call.
 func VerifyWithTrustedRoot(_ context.Context, trustedRoot root.TrustedMaterial, data, sig []byte, identities ...verify.CertificateIdentity) (*VerificationSummary, error) {
-	// Parse CMS/PKCS7 signature.
-	var der []byte
-	if blk, _ := pem.Decode(sig); blk != nil {
-		der = blk.Bytes
-	} else {
-		der = sig
-	}
-	sd, err := cms.ParseSignedData(der)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse signature: %w", err)
-	}
-
 	// Build the SignedEntity adapter (performs CMS-specific MessageDigest check).
-	entity, err := NewCMSSignedEntity(sd, data)
+	entity, err := NewCMSSignedEntityFromSig(data, sig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build signed entity: %w", err)
 	}

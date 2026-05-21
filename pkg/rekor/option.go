@@ -16,26 +16,13 @@
 package rekor
 
 import (
-	"context"
-
-	"github.com/sigstore/cosign/v3/pkg/cosign"
 	"github.com/sigstore/rekor/pkg/client"
 )
 
 type Option func(*options)
 
 type options struct {
-	rekorPublicKeys CosignRekorKeyProvider
-	clientOpts      []client.Option
-}
-
-// CosignRekorKeyProvider is a function that returns the Rekor public keys in cosign's specialized format.
-type CosignRekorKeyProvider func(ctx context.Context) (*cosign.TrustedTransparencyLogPubKeys, error)
-
-func WithCosignRekorKeyProvider(f CosignRekorKeyProvider) Option {
-	return func(o *options) {
-		o.rekorPublicKeys = f
-	}
+	clientOpts []client.Option
 }
 
 func WithClientOption(opts ...client.Option) Option {
