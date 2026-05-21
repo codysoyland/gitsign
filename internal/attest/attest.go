@@ -31,19 +31,23 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage"
-	"github.com/go-openapi/strfmt"
 	spb "github.com/in-toto/attestation/go/v1"
 	"github.com/jonboulle/clockwork"
-	"github.com/sigstore/cosign/v3/cmd/cosign/cli/signcommon"
-	"github.com/sigstore/cosign/v3/pkg/types"
 	utils "github.com/sigstore/gitsign/internal"
 	gitsignconfig "github.com/sigstore/gitsign/internal/config"
-	rekorclient "github.com/sigstore/rekor/pkg/generated/client"
+	"github.com/sigstore/rekor/pkg/generated/client"
+	"github.com/sigstore/rekor/pkg/generated/client/entries"
 	"github.com/sigstore/rekor/pkg/generated/models"
+	"github.com/sigstore/rekor/pkg/types"
+	intoto "github.com/sigstore/rekor/pkg/types/intoto"
+	intoto_v001 "github.com/sigstore/rekor/pkg/types/intoto/v0.0.1"
+	"github.com/sigstore/sigstore/pkg/signature"
 	dssesig "github.com/sigstore/sigstore/pkg/signature/dsse"
 	signatureoptions "github.com/sigstore/sigstore/pkg/signature/options"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/structpb"
+
+	"github.com/go-openapi/strfmt"
 )
 
 const (
@@ -51,24 +55,32 @@ const (
 	TreeRef          = "refs/attestations/trees"
 	DigestTypeCommit = "gitCommit"
 	DigestTypeTree   = "gitTree"
+
+	intotoPayloadType = "application/vnd.in-toto+json"
 )
 
 var (
 	clock = clockwork.NewRealClock()
 )
 
-// rekorUpload stubs out cosign.TLogUploadInTotoAttestation for testing.
-type rekorUpload func(ctx context.Context, rekorClient *rekorclient.Rekor, signature []byte, pemBytes []byte) (*models.LogEntryAnon, error)
+// SignerVerifier contains keys or certs to sign and verify.
+type SignerVerifier struct {
+	Cert []byte
+	signature.SignerVerifier
+}
+
+// RekorUpload uploads an in-toto attestation envelope to Rekor.
+type RekorUpload func(ctx context.Context, rekorClient *client.Rekor, signature []byte, pemBytes []byte) (*models.LogEntryAnon, error)
 
 type Attestor struct {
 	repo       *git.Repository
-	sv         *signcommon.SignerVerifier
-	rekorFn    rekorUpload
+	sv         *SignerVerifier
+	rekorFn    RekorUpload
 	config     *gitsignconfig.Config
 	digestType string
 }
 
-func NewAttestor(repo *git.Repository, sv *signcommon.SignerVerifier, rekorFn rekorUpload, config *gitsignconfig.Config, digestType string) *Attestor {
+func NewAttestor(repo *git.Repository, sv *SignerVerifier, rekorFn RekorUpload, config *gitsignconfig.Config, digestType string) *Attestor {
 	return &Attestor{
 		repo:       repo,
 		sv:         sv,
@@ -76,6 +88,33 @@ func NewAttestor(repo *git.Repository, sv *signcommon.SignerVerifier, rekorFn re
 		config:     config,
 		digestType: digestType,
 	}
+}
+
+// TLogUploadInTotoAttestation uploads an in-toto attestation to Rekor.
+func TLogUploadInTotoAttestation(ctx context.Context, rekorClient *client.Rekor, sig []byte, pemBytes []byte) (*models.LogEntryAnon, error) {
+	e, err := types.NewProposedEntry(ctx, intoto.KIND, intoto_v001.APIVERSION, types.ArtifactProperties{
+		ArtifactBytes:  sig,
+		PublicKeyBytes: [][]byte{pemBytes},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("creating intoto entry: %w", err)
+	}
+
+	params := entries.NewCreateLogEntryParamsWithContext(ctx)
+	params.SetProposedEntry(e)
+	resp, err := rekorClient.Entries.CreateLogEntry(params)
+	if err != nil {
+		// If the entry already exists, treat it as success.
+		var existsErr *entries.CreateLogEntryConflict
+		if errors.As(err, &existsErr) {
+			return &models.LogEntryAnon{}, nil
+		}
+		return nil, err
+	}
+	for _, p := range resp.Payload {
+		return &p, nil
+	}
+	return nil, errors.New("bad response from server")
 }
 
 // WriteFile is a convenience wrapper around WriteAttestation that takes in a filepath rather than an io.Reader.
@@ -261,7 +300,7 @@ func (a *Attestor) signPayload(ctx context.Context, sha plumbing.Hash, b []byte,
 	if err != nil {
 		return nil, err
 	}
-	wrapped := dssesig.WrapSigner(a.sv, types.IntotoPayloadType)
+	wrapped := dssesig.WrapSigner(a.sv, intotoPayloadType)
 	envelope, err := wrapped.SignMessage(bytes.NewReader(payload), signatureoptions.WithContext(ctx))
 	if err != nil {
 		return nil, err
@@ -269,12 +308,12 @@ func (a *Attestor) signPayload(ctx context.Context, sha plumbing.Hash, b []byte,
 
 	rekorHost, rekorBasePath := utils.StripURL(a.config.Rekor)
 
-	tc := &rekorclient.TransportConfig{
+	tc := &client.TransportConfig{
 		Host:     rekorHost,
 		BasePath: rekorBasePath,
 		Schemes:  []string{"https"},
 	}
-	rcfg := rekorclient.NewHTTPClientWithConfig(strfmt.Default, tc)
+	rcfg := client.NewHTTPClientWithConfig(strfmt.Default, tc)
 
 	// Upload to rekor
 	entry, err := a.rekorFn(ctx, rcfg, envelope, a.sv.Cert)
@@ -361,16 +400,16 @@ func appendTree(repo *git.Repository, treeSHA plumbing.Hash, newEntries []object
 	}
 
 	// Convert back to list.
-	entries := make([]object.TreeEntry, 0, len(files))
+	entryList := make([]object.TreeEntry, 0, len(files))
 	for _, e := range files {
-		entries = append(entries, e)
+		entryList = append(entryList, e)
 	}
 	// Git expects trees to be sorted by name.
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name < entries[j].Name
+	sort.Slice(entryList, func(i, j int) bool {
+		return entryList[i].Name < entryList[j].Name
 	})
 
 	return encode(repo.Storer, &object.Tree{
-		Entries: entries,
+		Entries: entryList,
 	})
 }

@@ -16,14 +16,15 @@ package attest
 
 import (
 	"context"
+	"crypto"
 	"fmt"
+	"os"
 
-	"github.com/go-git/go-git/v5"
-	cosignopts "github.com/sigstore/cosign/v3/cmd/cosign/cli/options"
-	"github.com/sigstore/cosign/v3/cmd/cosign/cli/signcommon"
-	"github.com/sigstore/cosign/v3/pkg/cosign"
-	"github.com/sigstore/gitsign/internal/attest"
+	gogit "github.com/go-git/go-git/v5"
+	internatattest "github.com/sigstore/gitsign/internal/attest"
 	"github.com/sigstore/gitsign/internal/config"
+	"github.com/sigstore/gitsign/internal/fulcio"
+	"github.com/sigstore/sigstore/pkg/signature"
 	"github.com/spf13/cobra"
 )
 
@@ -50,7 +51,7 @@ func (o *options) AddFlags(cmd *cobra.Command) {
 }
 
 func (o *options) Run(ctx context.Context) error {
-	repo, err := git.PlainOpen(".")
+	repo, err := gogit.PlainOpen(".")
 	if err != nil {
 		return fmt.Errorf("error opening repo: %w", err)
 	}
@@ -63,7 +64,7 @@ func (o *options) Run(ctx context.Context) error {
 	// If we're attaching the attestation to a tree, resolve the tree SHA.
 	sha := head.Hash()
 	refName := attCommitRef
-	digestType := attest.DigestTypeCommit
+	digestType := internatattest.DigestTypeCommit
 	if o.FlagObjectType == FlagObjectTypeTree {
 		commit, err := repo.CommitObject(head.Hash())
 		if err != nil {
@@ -72,21 +73,24 @@ func (o *options) Run(ctx context.Context) error {
 		sha = commit.TreeHash
 
 		refName = attTreeRef
-		digestType = attest.DigestTypeTree
+		digestType = internatattest.DigestTypeTree
 	}
 
-	sv, closerFunc, err := signcommon.GetSignerVerifier(ctx, "", "", cosignopts.KeyOpts{
-		FulcioURL:    o.Config.Fulcio,
-		RekorURL:     o.Config.Rekor,
-		OIDCIssuer:   o.Config.Issuer,
-		OIDCClientID: o.Config.ClientID,
-	})
+	// Get identity from Fulcio using gitsign's own OIDC flow.
+	ident, err := fulcio.NewIdentity(ctx, o.Config, os.Stdin, os.Stderr)
 	if err != nil {
-		return fmt.Errorf("getting signer: %w", err)
+		return fmt.Errorf("getting identity: %w", err)
 	}
-	defer closerFunc()
 
-	attestor := attest.NewAttestor(repo, sv, cosign.TLogUploadInTotoAttestation, o.Config, digestType)
+	sv, err := signature.LoadSignerVerifier(ident.PrivateKey, crypto.SHA256)
+	if err != nil {
+		return fmt.Errorf("loading signer verifier: %w", err)
+	}
+
+	attestor := internatattest.NewAttestor(repo, &internatattest.SignerVerifier{
+		SignerVerifier: sv,
+		Cert:           ident.CertPEM,
+	}, internatattest.TLogUploadInTotoAttestation, o.Config, digestType)
 
 	out, err := attestor.WriteFile(ctx, refName, sha, o.FlagPath, o.FlagAttestationType)
 	if err != nil {
