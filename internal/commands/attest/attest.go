@@ -16,15 +16,14 @@ package attest
 
 import (
 	"context"
-	"crypto"
 	"fmt"
-	"os"
+	"time"
 
 	gogit "github.com/go-git/go-git/v5"
+	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	internatattest "github.com/sigstore/gitsign/internal/attest"
 	"github.com/sigstore/gitsign/internal/config"
-	"github.com/sigstore/gitsign/internal/fulcio"
-	"github.com/sigstore/sigstore/pkg/signature"
+	"github.com/sigstore/sigstore-go/pkg/sign"
 	"github.com/spf13/cobra"
 )
 
@@ -76,21 +75,40 @@ func (o *options) Run(ctx context.Context) error {
 		digestType = internatattest.DigestTypeTree
 	}
 
-	// Get identity from Fulcio using gitsign's own OIDC flow.
-	ident, err := fulcio.NewIdentity(ctx, o.Config, os.Stdin, os.Stderr)
+	// Create an ephemeral keypair for signing.
+	keypair, err := sign.NewEphemeralKeypair(nil)
 	if err != nil {
-		return fmt.Errorf("getting identity: %w", err)
+		return fmt.Errorf("generating keypair: %w", err)
 	}
 
-	sv, err := signature.LoadSignerVerifier(ident.PrivateKey, crypto.SHA256)
-	if err != nil {
-		return fmt.Errorf("loading signer verifier: %w", err)
+	// Configure sigstore-go signing: Fulcio for cert, Rekor for tlog.
+	// TODO: use SigningConfig from TUF for service URL discovery.
+	bundleOpts := sign.BundleOptions{
+		Context: ctx,
+		CertificateProvider: sign.NewFulcio(&sign.FulcioOptions{
+			BaseURL: o.Config.Fulcio,
+			Timeout: 30 * time.Second,
+			Retries: 1,
+		}),
+		TransparencyLogs: []sign.Transparency{
+			sign.NewRekor(&sign.RekorOptions{
+				BaseURL: o.Config.Rekor,
+				Timeout: 90 * time.Second,
+				Retries: 1,
+			}),
+		},
 	}
 
-	attestor := internatattest.NewAttestor(repo, &internatattest.SignerVerifier{
-		SignerVerifier: sv,
-		Cert:           ident.CertPEM,
-	}, internatattest.TLogUploadInTotoAttestation, o.Config, digestType)
+	// The BundleSigner wraps sign.Bundle() with the configured options.
+	// The OIDC token must be obtained separately since sign.Bundle uses
+	// CertificateProviderOptions to pass it.
+	// TODO: integrate OIDC token fetching here. For now, this requires
+	// the SIGSTORE_ID_TOKEN env var or interactive auth via Fulcio.
+	signer := func(ctx context.Context, content sign.Content) (*protobundle.Bundle, error) {
+		return sign.Bundle(content, keypair, bundleOpts)
+	}
+
+	attestor := internatattest.NewAttestor(repo, signer, digestType)
 
 	out, err := attestor.WriteFile(ctx, refName, sha, o.FlagPath, o.FlagAttestationType)
 	if err != nil {

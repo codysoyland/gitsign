@@ -23,7 +23,6 @@ import (
 	"fmt"
 
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/sigstore/gitsign/pkg/rekor"
 	"github.com/sigstore/rekor/pkg/generated/models"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/verify"
@@ -35,7 +34,7 @@ type VerificationSummary struct {
 	Cert *x509.Certificate
 	// Rekor log entry of the commit.
 	LogEntry *models.LogEntryAnon
-	// Result from sigstore-go verification (populated when using VerifyWithTrustedRoot).
+	// Result from sigstore-go verification.
 	Result *verify.VerificationResult
 	// List of claims about what succeeded / failed during validation.
 	// This can be used to get details on what succeeded / failed during
@@ -65,84 +64,23 @@ func NewClaim(c ClaimCondition, ok bool) Claim {
 	}
 }
 
-// Verify takes a context, rekor verifier client, Git object data (everything but the signature), and a Git signature.
-// A VerificationSummary is returned with the signing certificate & Rekor transparency log index of the Git object, if found,
-// and whether each is valid for the given Git data.
-func Verify(ctx context.Context, git Verifier, rekor rekor.Verifier, data, sig []byte, detached bool) (*VerificationSummary, error) {
-	claims := []Claim{}
-
-	cert, err := git.Verify(ctx, data, sig, detached)
-	if err != nil {
-		return nil, err
-	}
-	claims = append(claims, NewClaim(ClaimValidatedSignature, true))
-
-	if tlog, err := rekor.VerifyInclusion(ctx, sig, cert); err == nil {
-		return &VerificationSummary{
-			Cert:     cert,
-			LogEntry: tlog,
-			Claims:   claims,
-		}, nil
-	}
-
-	// Legacy rekor lookup: reconstruct the raw object bytes so their hash
-	// matches what git-core (and the legacy rekor entries) recorded. We
-	// assume sig is the SHA-1-form signature (gpgsig for commits, in-body
-	// PEM for tags) — which matches how legacy rekor entries were
-	// generated. For new gpgsig-sha256 signatures there are no legacy
-	// entries to look up, so this reconstruction is best-effort.
-	var raw []byte
-	switch {
-	case bytes.HasPrefix(data, []byte("tree ")):
-		raw, err = JoinCommit(&CommitSig{Payload: data, Gpgsig: sig})
-	case bytes.HasPrefix(data, []byte("object ")):
-		raw, err = JoinTag(&TagSig{Payload: data, InBody: sig})
-	default:
-		return nil, errors.New("could not determine Git object type")
-	}
-	if err != nil {
-		return nil, err
-	}
-	commit, err := ObjectHash(raw)
-	if err != nil {
-		return nil, err
-	}
-	tlog, err := rekor.Verify(ctx, commit, cert)
-	if err != nil {
-		return nil, fmt.Errorf("failed to validate rekor entry: %w", err)
-	}
-	claims = append(claims, NewClaim(ClaimValidatedRekorEntry, true))
-
-	return &VerificationSummary{
-		Cert:     cert,
-		LogEntry: tlog,
-		Claims:   claims,
-	}, nil
-}
-
 // VerifyWithTrustedRoot performs full verification of a Git signature using
 // sigstore-go's unified verification. It verifies the cryptographic signature,
 // certificate chain, transparency log inclusion, timestamps, and optionally
 // certificate identity — all in a single call.
 func VerifyWithTrustedRoot(_ context.Context, trustedRoot root.TrustedMaterial, data, sig []byte, identities ...verify.CertificateIdentity) (*VerificationSummary, error) {
-	// Build the SignedEntity adapter (performs CMS-specific MessageDigest check).
 	entity, err := NewCMSSignedEntityFromSig(data, sig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build signed entity: %w", err)
 	}
 
-	// Configure verifier options based on what's available in the entity.
 	var verifierOpts []verify.VerifierOption
 	if len(entity.tlogEntries) > 0 {
 		verifierOpts = append(verifierOpts, verify.WithTransparencyLog(1))
 		if len(entity.timestamps) > 0 {
-			verifierOpts = append(verifierOpts,
-				verify.WithObserverTimestamps(1),
-			)
+			verifierOpts = append(verifierOpts, verify.WithObserverTimestamps(1))
 		} else {
-			verifierOpts = append(verifierOpts,
-				verify.WithIntegratedTimestamps(1),
-			)
+			verifierOpts = append(verifierOpts, verify.WithIntegratedTimestamps(1))
 		}
 	} else if len(entity.timestamps) > 0 {
 		verifierOpts = append(verifierOpts, verify.WithSignedTimestamps(1))
@@ -155,7 +93,6 @@ func VerifyWithTrustedRoot(_ context.Context, trustedRoot root.TrustedMaterial, 
 		return nil, fmt.Errorf("failed to create verifier: %w", err)
 	}
 
-	// Build the policy.
 	policyOpts := make([]verify.PolicyOption, 0, len(identities)+1)
 	if len(identities) > 0 {
 		for _, id := range identities {
@@ -197,7 +134,7 @@ func VerifyWithTrustedRoot(_ context.Context, trustedRoot root.TrustedMaterial, 
 //
 // Signatures should be CMS/PKCS7 formatted.
 //
-// Deprecated: Use CertVerifier.Verify instead.
+// Deprecated: Use VerifyWithTrustedRoot instead.
 func VerifySignature(data, sig []byte, detached bool, rootCerts, intermediates *x509.CertPool) (*x509.Certificate, error) {
 	v, err := NewCertVerifier(WithRootPool(rootCerts), WithIntermediatePool(intermediates))
 	if err != nil {

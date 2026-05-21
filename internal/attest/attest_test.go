@@ -20,7 +20,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -36,10 +35,9 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/jonboulle/clockwork"
 	"github.com/secure-systems-lab/go-securesystemslib/dsse"
-	gitsignconfig "github.com/sigstore/gitsign/internal/config"
-	"github.com/sigstore/rekor/pkg/generated/client"
-	"github.com/sigstore/rekor/pkg/generated/models"
-	"github.com/sigstore/sigstore/pkg/signature"
+	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
+	protodsse "github.com/sigstore/protobuf-specs/gen/pb-go/dsse"
+	"github.com/sigstore/sigstore-go/pkg/sign"
 )
 
 func TestMain(m *testing.M) {
@@ -47,8 +45,30 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// fakeBundleSigner creates a BundleSigner that produces a fake DSSE bundle
+// with a fixed signature.
+func fakeBundleSigner(_ context.Context, content sign.Content) (*protobundle.Bundle, error) {
+	// DSSEData stores raw payload in Data, while PreAuthEncoding() returns the PAE.
+	// sign.Bundle() calls content.Bundle() which sets Payload to the raw data.
+	dsseContent, ok := content.(*sign.DSSEData)
+	if !ok {
+		return nil, fmt.Errorf("expected DSSEData content")
+	}
+	return &protobundle.Bundle{
+		MediaType: "application/vnd.dev.sigstore.bundle.v0.3+json",
+		Content: &protobundle.Bundle_DsseEnvelope{
+			DsseEnvelope: &protodsse.Envelope{
+				Payload:     dsseContent.Data,
+				PayloadType: intotoPayloadType,
+				Signatures: []*protodsse.Signature{
+					{Sig: []byte("tacocat")},
+				},
+			},
+		},
+	}, nil
+}
+
 func TestAttestCommitRef(t *testing.T) {
-	sv := &SignerVerifier{SignerVerifier: fakeSV{}}
 	ctx := context.Background()
 
 	storer := memory.NewStorage()
@@ -67,12 +87,7 @@ func TestAttestCommitRef(t *testing.T) {
 	name := "test.json"
 	content := readFile(t, filepath.Join("testdata/", name))
 
-	cfg, err := gitsignconfig.Get()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	attestor := NewAttestor(repo, sv, fakeRekor, cfg, DigestTypeCommit)
+	attestor := NewAttestor(repo, fakeBundleSigner, DigestTypeCommit)
 
 	ad := []gitAttestData{
 		{
@@ -131,7 +146,6 @@ func TestAttestCommitRef(t *testing.T) {
 }
 
 func TestAttestTreeRef(t *testing.T) {
-	sv := &SignerVerifier{SignerVerifier: fakeSV{}}
 	ctx := context.Background()
 
 	storer := memory.NewStorage()
@@ -150,9 +164,7 @@ func TestAttestTreeRef(t *testing.T) {
 	name := "test.json"
 	content := readFile(t, filepath.Join("testdata", name))
 
-	cfg, _ := gitsignconfig.Get()
-
-	attestor := NewAttestor(repo, sv, fakeRekor, cfg, DigestTypeTree)
+	attestor := NewAttestor(repo, fakeBundleSigner, DigestTypeTree)
 
 	ad := []gitAttestData{
 		{
@@ -274,29 +286,12 @@ func verifyContent(t *testing.T, repo *git.Repository, sha plumbing.Hash, want [
 	}
 }
 
-type fakeSV struct {
-	signature.SignerVerifier
-}
-
-func (fakeSV) SignMessage(_ io.Reader, _ ...signature.SignOption) ([]byte, error) {
-	return []byte("tacocat"), nil
-}
-
-func fakeRekor(_ context.Context, _ *client.Rekor, _, _ []byte) (*models.LogEntryAnon, error) {
-	id := "foo"
-	index := int64(1)
-	return &models.LogEntryAnon{
-		LogID:    &id,
-		LogIndex: &index,
-	}, nil
-}
-
-func parsePayload(t *testing.T, d *dsse.Envelope) interface{} {
+func parsePayload(t *testing.T, d *dsse.Envelope) any {
 	p, err := base64.StdEncoding.DecodeString(d.Payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var j interface{}
+	var j any
 	err = json.Unmarshal(p, &j)
 	if err != nil {
 		t.Fatal(err)
