@@ -1,11 +1,10 @@
-//
-// Copyright 2023 The Sigstore Authors.
+// Copyright 2023 The Sigstore Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//      http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -18,8 +17,10 @@
 package initialize
 
 import (
-	"github.com/sigstore/cosign/v3/cmd/cosign/cli/initialize"
-	"github.com/sigstore/sigstore/pkg/tuf"
+	"fmt"
+
+	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/sigstore/sigstore-go/pkg/tuf"
 	"github.com/spf13/cobra"
 )
 
@@ -28,9 +29,8 @@ type options struct {
 	Root   string
 }
 
-// AddFlags implements Interface
 func (o *options) AddFlags(cmd *cobra.Command) {
-	cmd.Flags().StringVar(&o.Mirror, "mirror", tuf.DefaultRemoteRoot,
+	cmd.Flags().StringVar(&o.Mirror, "mirror", "",
 		"GCS bucket to a Sigstore TUF repository, or HTTP(S) base URL, or file:/// for local filestore remote (air-gap)")
 
 	cmd.Flags().StringVar(&o.Root, "root", "",
@@ -67,8 +67,16 @@ gitsign initialize -root <url>
 
 # initialize with an out-of-band root key file and custom repository mirror.
 gitsign initialize -mirror <url> -root <url>`,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			return initialize.DoInitialize(cmd.Context(), o.Root, o.Mirror)
+		RunE: func(_ *cobra.Command, _ []string) error {
+			opts := tuf.DefaultOptions()
+			if o.Mirror != "" {
+				opts.RepositoryBaseURL = o.Mirror
+			}
+			_, err := root.FetchTrustedRootWithOptions(opts)
+			if err != nil {
+				return fmt.Errorf("error initializing TUF root: %w", err)
+			}
+			return nil
 		},
 	}
 

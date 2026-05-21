@@ -26,20 +26,44 @@ import (
 	"github.com/sigstore/gitsign/internal/config"
 	"github.com/sigstore/gitsign/internal/fulcio/fulcioroots"
 	rekorinternal "github.com/sigstore/gitsign/internal/rekor"
+	gsigstore "github.com/sigstore/gitsign/internal/sigstore"
 	"github.com/sigstore/gitsign/pkg/git"
 	"github.com/sigstore/gitsign/pkg/rekor"
+	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/sigstore/sigstore-go/pkg/verify"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
 )
 
 type Verifier struct {
+	// Legacy fields (used by NewVerifierWithCosignOpts path)
 	git   git.Verifier
 	cert  cert.Verifier
 	rekor rekor.Verifier
+
+	// New fields (used by NewVerifier path)
+	trustedRoot root.TrustedMaterial
+	identities  []verify.CertificateIdentity
+}
+
+// NewVerifier creates a Verifier using sigstore-go for verification.
+// Identity checking is optional — if no identities are provided, identity
+// claims will not be validated (and the ClaimValidatedCertificate claim
+// will be false).
+func NewVerifier(cfg *config.Config, identities ...verify.CertificateIdentity) (*Verifier, error) {
+	tr, err := gsigstore.FetchTrustedRoot(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("error fetching trusted root: %w", err)
+	}
+
+	return &Verifier{
+		trustedRoot: tr,
+		identities:  identities,
+	}, nil
 }
 
 // NewVerifierWithCosignOpts implements a Gitsign verifier using Cosign CertVerifyOptions.
-// Note: not all options are supported.
-//   - cert: This is always taken from the commit.
+//
+// Deprecated: Use NewVerifier instead.
 func NewVerifierWithCosignOpts(ctx context.Context, cfg *config.Config, opts *cosignopts.CertVerifyOptions) (*Verifier, error) {
 	root, intermediate, err := fulcioroots.NewFromConfig(ctx, cfg)
 	if err != nil {
@@ -79,11 +103,6 @@ func NewVerifierWithCosignOpts(ctx context.Context, cfg *config.Config, opts *co
 		return nil, fmt.Errorf("failed to create rekor client: %w", err)
 	}
 
-	// Optionally include cert.Verifier.
-	// This needs to be optional because when verifying with
-	// `git verify-commit` we don't have access to issuer / identity details.
-	// In these cases, clients should look for the certificate validated claim
-	// and warn if missing.
 	var certverifier cert.Verifier
 	if opts != nil {
 		ctpub, err := cosign.GetCTLogPubs(ctx)
@@ -118,7 +137,12 @@ func NewVerifierWithCosignOpts(ctx context.Context, cfg *config.Config, opts *co
 }
 
 func (v *Verifier) Verify(ctx context.Context, data []byte, sig []byte, detached bool) (*git.VerificationSummary, error) {
-	// TODO: we probably want to deprecate git.Verify in favor of this struct.
+	// Use the sigstore-go path if a trusted root is available.
+	if v.trustedRoot != nil {
+		return git.VerifyWithTrustedRoot(ctx, v.trustedRoot, data, sig, v.identities...)
+	}
+
+	// Legacy cosign-based verification path.
 	summary, err := git.Verify(ctx, v.git, v.rekor, data, sig, detached)
 	if err != nil {
 		return summary, err

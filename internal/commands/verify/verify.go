@@ -23,23 +23,30 @@ import (
 
 	gogit "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
-	cosignopts "github.com/sigstore/cosign/v3/cmd/cosign/cli/options"
-	"github.com/sigstore/cosign/v3/pkg/cosign"
 	"github.com/sigstore/gitsign/internal"
 	"github.com/sigstore/gitsign/internal/config"
 	"github.com/sigstore/gitsign/internal/gitsign"
 	"github.com/sigstore/gitsign/pkg/git"
+	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
+	"github.com/sigstore/sigstore-go/pkg/verify"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
 	"github.com/spf13/cobra"
 )
 
 type options struct {
 	Config *config.Config
-	cosignopts.CertVerifyOptions
+
+	CertificateIdentity      string
+	CertificateIdentityRegex string
+	CertificateOIDCIssuer    string
+	CertificateOIDCIssuerRegex string
 }
 
 func (o *options) AddFlags(cmd *cobra.Command) {
-	o.CertVerifyOptions.AddFlags(cmd)
+	cmd.Flags().StringVar(&o.CertificateIdentity, "certificate-identity", "", "the identity expected in a valid Fulcio certificate, e.g. user@example.com")
+	cmd.Flags().StringVar(&o.CertificateIdentityRegex, "certificate-identity-regexp", "", "a regex for the identity expected in a valid Fulcio certificate")
+	cmd.Flags().StringVar(&o.CertificateOIDCIssuer, "certificate-oidc-issuer", "", "the OIDC issuer expected in a valid Fulcio certificate, e.g. https://token.actions.githubusercontent.com")
+	cmd.Flags().StringVar(&o.CertificateOIDCIssuerRegex, "certificate-oidc-issuer-regexp", "", "a regex for the OIDC issuer expected in a valid Fulcio certificate")
 }
 
 func (o *options) Run(_ io.Writer, args []string) error {
@@ -97,7 +104,23 @@ func (o *options) Run(_ io.Writer, args []string) error {
 		return fmt.Errorf("%w: %q", git.ErrUnsupportedSignatureType, p.Type)
 	}
 
-	v, err := gitsign.NewVerifierWithCosignOpts(ctx, o.Config, &o.CertVerifyOptions)
+	// Build certificate identities from flags.
+	var identities []verify.CertificateIdentity
+	if o.CertificateIdentity != "" || o.CertificateIdentityRegex != "" ||
+		o.CertificateOIDCIssuer != "" || o.CertificateOIDCIssuerRegex != "" {
+		id, err := verify.NewShortCertificateIdentity(
+			o.CertificateOIDCIssuer,
+			o.CertificateOIDCIssuerRegex,
+			o.CertificateIdentity,
+			o.CertificateIdentityRegex,
+		)
+		if err != nil {
+			return fmt.Errorf("error building certificate identity: %w", err)
+		}
+		identities = append(identities, id)
+	}
+
+	v, err := gitsign.NewVerifier(o.Config, identities...)
 	if err != nil {
 		return err
 	}
@@ -114,11 +137,26 @@ func (o *options) Run(_ io.Writer, args []string) error {
 func PrintSummary(w io.Writer, summary *git.VerificationSummary) {
 	fpr := internal.CertHexFingerprint(summary.Cert)
 
-	fmt.Fprintln(w, "tlog index:", *summary.LogEntry.LogIndex)                                           // nolint:errcheck
+	if summary.LogEntry != nil && summary.LogEntry.LogIndex != nil {
+		fmt.Fprintln(w, "tlog index:", *summary.LogEntry.LogIndex) // nolint:errcheck
+	} else if summary.Result != nil && len(summary.Result.VerifiedTimestamps) > 0 {
+		for _, ts := range summary.Result.VerifiedTimestamps {
+			if ts.Type == "Tlog" {
+				fmt.Fprintf(w, "tlog verified at: %s\n", ts.Timestamp) // nolint:errcheck
+				break
+			}
+		}
+	}
+
 	fmt.Fprintf(w, "gitsign: Signature made using certificate ID 0x%s | %v\n", fpr, summary.Cert.Issuer) // nolint:errcheck
 
-	ce := cosign.CertExtensions{Cert: summary.Cert}
-	fmt.Fprintf(w, "gitsign: Good signature from %v(%s)\n", cryptoutils.GetSubjectAlternateNames(summary.Cert), ce.GetIssuer()) // nolint:errcheck
+	// Extract issuer from Fulcio certificate extensions.
+	extensions, err := certificate.ParseExtensions(summary.Cert.Extensions)
+	issuer := ""
+	if err == nil {
+		issuer = extensions.Issuer
+	}
+	fmt.Fprintf(w, "gitsign: Good signature from %v(%s)\n", cryptoutils.GetSubjectAlternateNames(summary.Cert), issuer) // nolint:errcheck
 
 	for _, c := range summary.Claims {
 		fmt.Fprintf(w, "%s: %t\n", string(c.Key), c.Value) // nolint:errcheck
@@ -141,28 +179,10 @@ check the identity included in the signature's certificate.
 
 If no revision is specified, HEAD is used.`,
 		RunE: func(_ *cobra.Command, args []string) error {
-			// Simulate unknown flag errors.
-			if o.Cert != "" {
-				return fmt.Errorf("unknown flag: --certificate")
-			}
-			if o.CertChain != "" {
-				return fmt.Errorf("unknown flag: --certificate-chain")
-			}
-
 			return o.Run(os.Stdout, args)
 		},
 	}
 	o.AddFlags(cmd)
-
-	// Hide flags we don't implement.
-	// --certificate: The cert should always come from the commit.
-	_ = cmd.Flags().MarkHidden("certificate")
-	// --certificate-chain: We only support reading from a TUF root at the moment.
-	// TODO: add support for this.
-	_ = cmd.Flags().MarkHidden("certificate-chain")
-	// --ca-intermediates and --ca-roots
-	_ = cmd.Flags().MarkHidden("ca-intermediates")
-	_ = cmd.Flags().MarkHidden("ca-roots")
 
 	return cmd
 }

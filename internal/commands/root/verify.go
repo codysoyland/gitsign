@@ -63,7 +63,7 @@ func commandVerify(o *options, s *gsio.Streams, args ...string) error {
 		return fmt.Errorf("failed to read signature data (detached: %T): %w", detached, err)
 	}
 
-	v, err := gitsign.NewVerifierWithCosignOpts(ctx, o.Config, nil)
+	v, err := gitsign.NewVerifier(o.Config)
 	if err != nil {
 		return err
 	}
