@@ -15,7 +15,6 @@
 package sigstore
 
 import (
-	"crypto/x509"
 	"fmt"
 
 	"github.com/sigstore/gitsign/internal/config"
@@ -35,26 +34,4 @@ func FetchTrustedRoot(_ *config.Config) (*root.TrustedRoot, error) {
 		return nil, fmt.Errorf("fetching trusted root: %w", err)
 	}
 	return tr, nil
-}
-
-// CertPoolsFromTrustedRoot extracts x509.CertPool objects from a TrustedRoot
-// for backward compatibility with code that still uses cert pools.
-func CertPoolsFromTrustedRoot(tr *root.TrustedRoot) (roots *x509.CertPool, intermediates *x509.CertPool) {
-	roots = x509.NewCertPool()
-	intermediates = x509.NewCertPool()
-
-	for _, ca := range tr.FulcioCertificateAuthorities() {
-		fca, ok := ca.(*root.FulcioCertificateAuthority)
-		if !ok {
-			continue
-		}
-		if fca.Root != nil {
-			roots.AddCert(fca.Root)
-		}
-		for _, ic := range fca.Intermediates {
-			intermediates.AddCert(ic)
-		}
-	}
-
-	return roots, intermediates
 }

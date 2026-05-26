@@ -192,17 +192,41 @@ func NewIdentityFactory(in io.Reader, out io.Writer) *IdentityFactory {
 	}
 }
 
-func (f *IdentityFactory) NewIdentity(ctx context.Context, cfg *config.Config) (*Identity, error) {
+// GetIDToken obtains an OIDC identity token using the configured token
+// provider or interactive browser flow. This can be used independently of
+// the full identity flow (e.g. to pass a token to sigstore-go's Fulcio
+// CertificateProvider).
+func (f *IdentityFactory) GetIDToken(ctx context.Context, cfg *config.Config) (string, error) {
 	clientID := cfg.ClientID
 
 	clientSecret, err := cfg.ClientSecret()
-
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 
-	// Autoclose only works if we don't go through the identity selection page
-	// (otherwise it'll show a countdown timer that doesn't work)
+	// If enabled, try OIDC token providers to get a token, unless the token
+	// provider is "interactive" (in which case always do default interactive
+	// flow).
+	var provider providers.Interface
+	if cfg.TokenProvider == "" && providers.Enabled(ctx) {
+		provider = defaultFlowProvider{}
+	} else if cfg.TokenProvider != "" && cfg.TokenProvider != "interactive" {
+		fmt.Fprintln(f.out, "using token provider", cfg.TokenProvider) // nolint:errcheck
+		p, err := providers.ProvideFrom(ctx, cfg.TokenProvider)
+		if err != nil {
+			return "", fmt.Errorf("error getting token provider %q: %w", cfg.TokenProvider, err)
+		}
+		provider = p
+	}
+	if provider != nil {
+		idToken, err := provider.Provide(ctx, clientID)
+		if err != nil {
+			return "", fmt.Errorf("error getting id token: %w", err)
+		}
+		return idToken, nil
+	}
+
+	// Fall back to interactive browser-based OIDC flow.
 	if cfg.ConnectorID == "" {
 		cfg.Autoclose = false
 	}
@@ -219,31 +243,18 @@ func (f *IdentityFactory) NewIdentity(ctx context.Context, cfg *config.Config) (
 	if cfg.ConnectorID != "" {
 		defaultFlow.ExtraAuthURLParams = []oauth2.AuthCodeOption{oauthflow.ConnectorIDOpt(cfg.ConnectorID)}
 	}
-	var authFlow oauthflow.TokenGetter = defaultFlow
 
-	// If enabled, try OIDC token providers to get a token. unless the token provider is "interactive" (in which case always do default interactive flow).
-	var provider providers.Interface
-	if cfg.TokenProvider == "" && providers.Enabled(ctx) {
-		// If no token provider is set, look for any available provider to use.
-		provider = defaultFlowProvider{}
-	} else if cfg.TokenProvider != "" && cfg.TokenProvider != "interactive" {
-		fmt.Fprintln(f.out, "using token provider", cfg.TokenProvider) // nolint:errcheck
-
-		// If a token provider is explicitly set always use it, unless it's "interactive",
-		// which means always use the default interactive flow.
-		p, err := providers.ProvideFrom(ctx, cfg.TokenProvider)
-		if err != nil {
-			return nil, fmt.Errorf("error getting token provider %q: %w", cfg.TokenProvider, err)
-		}
-		provider = p
+	tok, err := oauthflow.OIDConnect(cfg.Issuer, clientID, clientSecret, cfg.RedirectURL, defaultFlow)
+	if err != nil {
+		return "", fmt.Errorf("error getting id token: %w", err)
 	}
-	if provider != nil {
-		idToken, err := provider.Provide(ctx, clientID)
-		if err != nil {
-			fmt.Fprintln(f.out, "error getting id token:", err) // nolint:errcheck
-			return nil, fmt.Errorf("error getting id token: %w", err)
-		}
-		authFlow = &oauthflow.StaticTokenGetter{RawToken: idToken}
+	return tok.RawString, nil
+}
+
+func (f *IdentityFactory) NewIdentity(ctx context.Context, cfg *config.Config) (*Identity, error) {
+	idToken, err := f.GetIDToken(ctx, cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -251,13 +262,18 @@ func (f *IdentityFactory) NewIdentity(ctx context.Context, cfg *config.Config) (
 		return nil, fmt.Errorf("generating private key: %w", err)
 	}
 
+	clientSecret, err := cfg.ClientSecret()
+	if err != nil {
+		return nil, err
+	}
+
 	client, err := fulcio.NewClient(cfg.Fulcio,
 		fulcio.OIDCOptions{
 			Issuer:       cfg.Issuer,
-			ClientID:     clientID,
+			ClientID:     cfg.ClientID,
 			ClientSecret: clientSecret,
 			RedirectURL:  cfg.RedirectURL,
-			TokenGetter:  authFlow,
+			TokenGetter:  &oauthflow.StaticTokenGetter{RawToken: idToken},
 		})
 	if err != nil {
 		return nil, fmt.Errorf("error creating Fulcio client: %w", err)

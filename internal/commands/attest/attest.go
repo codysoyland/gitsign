@@ -17,12 +17,14 @@ package attest
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	gogit "github.com/go-git/go-git/v5"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
-	internatattest "github.com/sigstore/gitsign/internal/attest"
+	attestlib "github.com/sigstore/gitsign/internal/attest"
 	"github.com/sigstore/gitsign/internal/config"
+	"github.com/sigstore/gitsign/internal/fulcio"
 	"github.com/sigstore/sigstore-go/pkg/sign"
 	"github.com/spf13/cobra"
 )
@@ -63,7 +65,7 @@ func (o *options) Run(ctx context.Context) error {
 	// If we're attaching the attestation to a tree, resolve the tree SHA.
 	sha := head.Hash()
 	refName := attCommitRef
-	digestType := internatattest.DigestTypeCommit
+	digestType := attestlib.DigestTypeCommit
 	if o.FlagObjectType == FlagObjectTypeTree {
 		commit, err := repo.CommitObject(head.Hash())
 		if err != nil {
@@ -72,16 +74,21 @@ func (o *options) Run(ctx context.Context) error {
 		sha = commit.TreeHash
 
 		refName = attTreeRef
-		digestType = internatattest.DigestTypeTree
+		digestType = attestlib.DigestTypeTree
 	}
 
-	// Create an ephemeral keypair for signing.
+	// Obtain OIDC token using gitsign's configured providers.
+	idf := fulcio.NewIdentityFactory(os.Stdin, os.Stderr)
+	idToken, err := idf.GetIDToken(ctx, o.Config)
+	if err != nil {
+		return fmt.Errorf("error getting OIDC token: %w", err)
+	}
+
 	keypair, err := sign.NewEphemeralKeypair(nil)
 	if err != nil {
 		return fmt.Errorf("generating keypair: %w", err)
 	}
 
-	// Configure sigstore-go signing: Fulcio for cert, Rekor for tlog.
 	// TODO: use SigningConfig from TUF for service URL discovery.
 	bundleOpts := sign.BundleOptions{
 		Context: ctx,
@@ -90,6 +97,9 @@ func (o *options) Run(ctx context.Context) error {
 			Timeout: 30 * time.Second,
 			Retries: 1,
 		}),
+		CertificateProviderOptions: &sign.CertificateProviderOptions{
+			IDToken: idToken,
+		},
 		TransparencyLogs: []sign.Transparency{
 			sign.NewRekor(&sign.RekorOptions{
 				BaseURL: o.Config.Rekor,
@@ -99,16 +109,11 @@ func (o *options) Run(ctx context.Context) error {
 		},
 	}
 
-	// The BundleSigner wraps sign.Bundle() with the configured options.
-	// The OIDC token must be obtained separately since sign.Bundle uses
-	// CertificateProviderOptions to pass it.
-	// TODO: integrate OIDC token fetching here. For now, this requires
-	// the SIGSTORE_ID_TOKEN env var or interactive auth via Fulcio.
 	signer := func(ctx context.Context, content sign.Content) (*protobundle.Bundle, error) {
 		return sign.Bundle(content, keypair, bundleOpts)
 	}
 
-	attestor := internatattest.NewAttestor(repo, signer, digestType)
+	attestor := attestlib.NewAttestor(repo, signer, digestType)
 
 	out, err := attestor.WriteFile(ctx, refName, sha, o.FlagPath, o.FlagAttestationType)
 	if err != nil {
