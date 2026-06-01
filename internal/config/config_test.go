@@ -88,6 +88,13 @@ func TestGet(t *testing.T) {
 		RekorMode:        "online",
 		Autoclose:        true,
 		AutocloseTimeout: 6,
+		overrides: map[string]bool{
+			"fulcio":      true,
+			"rekor":       true,
+			"connectorID": true,
+			"issuer":      true,
+			"redirectURL": true,
+		},
 	}
 
 	execFn = func() (io.Reader, error) {

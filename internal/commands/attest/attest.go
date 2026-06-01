@@ -21,10 +21,11 @@ import (
 	"time"
 
 	gogit "github.com/go-git/go-git/v5"
-	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	attestlib "github.com/sigstore/gitsign/internal/attest"
 	"github.com/sigstore/gitsign/internal/config"
 	"github.com/sigstore/gitsign/internal/fulcio"
+	gsigstore "github.com/sigstore/gitsign/internal/sigstore"
+	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	"github.com/sigstore/sigstore-go/pkg/sign"
 	"github.com/spf13/cobra"
 )
@@ -77,9 +78,18 @@ func (o *options) Run(ctx context.Context) error {
 		digestType = attestlib.DigestTypeTree
 	}
 
+	// Resolve signing service URLs from SigningConfig (if available).
+	sc := gsigstore.New(o.Config)
+	signingCfg, _ := sc.SigningConfig()
+	urls, err := gsigstore.ResolveURLs(o.Config, signingCfg)
+	if err != nil {
+		return fmt.Errorf("resolving service URLs: %w", err)
+	}
+	resolved := urls.ApplyTo(o.Config)
+
 	// Obtain OIDC token using gitsign's configured providers.
 	idf := fulcio.NewIdentityFactory(os.Stdin, os.Stderr)
-	idToken, err := idf.GetIDToken(ctx, o.Config)
+	idToken, err := idf.GetIDToken(ctx, resolved)
 	if err != nil {
 		return fmt.Errorf("error getting OIDC token: %w", err)
 	}
@@ -89,11 +99,10 @@ func (o *options) Run(ctx context.Context) error {
 		return fmt.Errorf("generating keypair: %w", err)
 	}
 
-	// TODO: use SigningConfig from TUF for service URL discovery.
 	bundleOpts := sign.BundleOptions{
 		Context: ctx,
 		CertificateProvider: sign.NewFulcio(&sign.FulcioOptions{
-			BaseURL: o.Config.Fulcio,
+			BaseURL: urls.FulcioURL,
 			Timeout: 30 * time.Second,
 			Retries: 1,
 		}),
@@ -102,14 +111,22 @@ func (o *options) Run(ctx context.Context) error {
 		},
 		TransparencyLogs: []sign.Transparency{
 			sign.NewRekor(&sign.RekorOptions{
-				BaseURL: o.Config.Rekor,
+				BaseURL: urls.RekorURL,
 				Timeout: 90 * time.Second,
 				Retries: 1,
 			}),
 		},
 	}
+	if urls.TSAURL != "" {
+		bundleOpts.TimestampAuthorities = []*sign.TimestampAuthority{
+			sign.NewTimestampAuthority(&sign.TimestampAuthorityOptions{
+				URL:     urls.TSAURL,
+				Timeout: 30 * time.Second,
+			}),
+		}
+	}
 
-	signer := func(ctx context.Context, content sign.Content) (*protobundle.Bundle, error) {
+	signer := func(_ context.Context, content sign.Content) (*protobundle.Bundle, error) {
 		return sign.Bundle(content, keypair, bundleOpts)
 	}
 

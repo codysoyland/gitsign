@@ -36,9 +36,9 @@ import (
 type options struct {
 	Config *config.Config
 
-	CertificateIdentity      string
-	CertificateIdentityRegex string
-	CertificateOIDCIssuer    string
+	CertificateIdentity        string
+	CertificateIdentityRegex   string
+	CertificateOIDCIssuer      string
 	CertificateOIDCIssuerRegex string
 }
 

@@ -75,16 +75,17 @@ func VerifyWithTrustedRoot(_ context.Context, trustedRoot root.TrustedMaterial, 
 	}
 
 	var verifierOpts []verify.VerifierOption
-	if len(entity.tlogEntries) > 0 {
+	switch {
+	case len(entity.tlogEntries) > 0:
 		verifierOpts = append(verifierOpts, verify.WithTransparencyLog(1))
 		if len(entity.timestamps) > 0 {
 			verifierOpts = append(verifierOpts, verify.WithObserverTimestamps(1))
 		} else {
 			verifierOpts = append(verifierOpts, verify.WithIntegratedTimestamps(1))
 		}
-	} else if len(entity.timestamps) > 0 {
+	case len(entity.timestamps) > 0:
 		verifierOpts = append(verifierOpts, verify.WithSignedTimestamps(1))
-	} else {
+	default:
 		verifierOpts = append(verifierOpts, verify.WithObserverTimestamps(1))
 	}
 

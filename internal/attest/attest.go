@@ -31,9 +31,9 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage"
-	"github.com/secure-systems-lab/go-securesystemslib/dsse"
 	spb "github.com/in-toto/attestation/go/v1"
 	"github.com/jonboulle/clockwork"
+	"github.com/secure-systems-lab/go-securesystemslib/dsse"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	"github.com/sigstore/sigstore-go/pkg/sign"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -371,4 +371,3 @@ func appendTree(repo *git.Repository, treeSHA plumbing.Hash, newEntries []object
 		Entries: entryList,
 	})
 }
-

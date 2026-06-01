@@ -29,6 +29,7 @@ import (
 	gsio "github.com/sigstore/gitsign/internal/io"
 	"github.com/sigstore/gitsign/internal/rekor"
 	"github.com/sigstore/gitsign/internal/signature"
+	gsigstore "github.com/sigstore/gitsign/internal/sigstore"
 )
 
 // commandSign implements gitsign commit signing.
@@ -42,7 +43,17 @@ func commandSign(o *options, s *gsio.Streams, args ...string) error {
 		return errors.New("specify --help, --sign, or --verify")
 	}
 
-	userIdent, err := fulcio.NewIdentity(ctx, o.Config, s.TTYIn, s.TTYOut)
+	// Resolve signing service URLs from SigningConfig (if available),
+	// with explicit config values taking precedence.
+	sc := gsigstore.New(o.Config)
+	signingCfg, _ := sc.SigningConfig()
+	urls, err := gsigstore.ResolveURLs(o.Config, signingCfg)
+	if err != nil {
+		return fmt.Errorf("resolving service URLs: %w", err)
+	}
+	resolved := urls.ApplyTo(o.Config)
+
+	userIdent, err := fulcio.NewIdentity(ctx, resolved, s.TTYIn, s.TTYOut)
 	if err != nil {
 		return fmt.Errorf("failed to get identity: %w", err)
 	}
@@ -70,24 +81,24 @@ func commandSign(o *options, s *gsio.Streams, args ...string) error {
 		return fmt.Errorf("failed to read message from stdin: %w", err)
 	}
 
-	rekor, err := rekor.NewClientContext(ctx, o.Config.Rekor)
+	rekor, err := rekor.NewClientContext(ctx, resolved.Rekor)
 	if err != nil {
 		return fmt.Errorf("failed to create rekor client: %w", err)
 	}
 
 	opts := signature.SignOptions{
 		Detached:           o.FlagDetachedSignature,
-		TimestampAuthority: o.Config.TimestampURL,
+		TimestampAuthority: resolved.TimestampURL,
 		Armor:              o.FlagArmor,
 		IncludeCerts:       o.FlagIncludeCerts,
 	}
-	if o.Config.MatchCommitter {
-		opts.UserName = o.Config.CommitterName
-		opts.UserEmail = o.Config.CommitterEmail
+	if resolved.MatchCommitter {
+		opts.UserName = resolved.CommitterName
+		opts.UserEmail = resolved.CommitterEmail
 	}
 
 	var fn git.SignFunc = git.LegacySHASign
-	if o.Config.RekorMode == "offline" {
+	if resolved.RekorMode == "offline" {
 		fn = git.Sign
 	}
 	resp, err := fn(ctx, rekor, userIdent, dataBuf.Bytes(), opts)

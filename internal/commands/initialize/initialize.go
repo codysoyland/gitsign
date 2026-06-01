@@ -19,6 +19,7 @@ package initialize
 import (
 	"fmt"
 
+	"github.com/sigstore/gitsign/internal/config"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/tuf"
 	"github.com/spf13/cobra"
@@ -38,7 +39,7 @@ func (o *options) AddFlags(cmd *cobra.Command) {
 	_ = cmd.Flags().SetAnnotation("root", cobra.BashCompSubdirsInDir, []string{})
 }
 
-func New() *cobra.Command {
+func New(cfg *config.Config) *cobra.Command {
 	o := &options{}
 
 	cmd := &cobra.Command{
@@ -69,8 +70,12 @@ gitsign initialize -root <url>
 gitsign initialize -mirror <url> -root <url>`,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			opts := tuf.DefaultOptions()
-			if o.Mirror != "" {
-				opts.RepositoryBaseURL = o.Mirror
+			mirror := o.Mirror
+			if mirror == "" && cfg != nil {
+				mirror = cfg.TUFMirror
+			}
+			if mirror != "" {
+				opts.RepositoryBaseURL = mirror
 			}
 			_, err := root.FetchTrustedRootWithOptions(opts)
 			if err != nil {

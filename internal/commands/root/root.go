@@ -100,7 +100,7 @@ func New(cfg *config.Config) *cobra.Command {
 	rootCmd.AddCommand(attest.New(cfg))
 	rootCmd.AddCommand(verify.New(cfg))
 	rootCmd.AddCommand(verifytag.New(cfg))
-	rootCmd.AddCommand(initialize.New())
+	rootCmd.AddCommand(initialize.New(cfg))
 	o.AddFlags(rootCmd)
 
 	return rootCmd
